@@ -84,6 +84,9 @@ GPU node                                                                     Fle
 └──────────────────────────────────────────────────────────────────┘        └───────────────────────────┘
 ```
 
+Production-oriented draft with Kafka, request-triggered traces, DCGM via Prometheus and job joins:
+[system-design.md](system-design.md).
+
 ### 5.1 Why extend NVIDIA's exporter
 
 `nvtrace_continuous_export` (nvtrace-tools, Apache-2.0, ~1,400 lines) already does the hard parts: rolling
