@@ -38,7 +38,7 @@ excalidraw.com with drag and drop, or in the Excalidraw VS Code extension.
      call for profiles.
    - **Trace cutter**: on a capture command, it cuts the window `t0..t1` out of the ring buffer, writes a
      Perfetto file and uploads it to object storage. It then POSTs a pointer to the collector.
-6. **OpenTelemetry Collector** on `localhost:4318` (Vector would also work) batches and retries, keeps a
+6. **OpenTelemetry Collector or Vector** on `localhost:4318` batches and retries, keeps a
    disk-backed queue for outages, and authenticates to the fleet with mTLS. It forwards to the ingest
    gateway.
 
@@ -95,7 +95,33 @@ boundary.
 Only fleet-side services talk to Kafka: the inference gateway and the ingest gateway produce, analytics
 consumes. GPU VMs never connect to the brokers.
 
-## 4. Design decisions
+## 4. Push or pull, arrow by arrow
+
+Push means the sender starts each transfer; pull means the receiver polls, scrapes or consumes. Arrows in
+the diagram always point the way the data flows.
+
+| From → to | Mode | How |
+|---|---|---|
+| Ring buffers → nvgx-agent | pull | The agent takes a snapshot every 5 s |
+| FleetSink → local collector | push | HTTP POST over loopback (OTLP logs for the OpenTelemetry Collector, or our JSON as-is for Vector's `http_server` source) |
+| Local collector → ingest gateway | push | OTLP/HTTPS with mTLS; disk queue and retries on failure |
+| Ingest gateway → Kafka | push | Kafka producer; the gateway can be a stock OpenTelemetry Collector (gateway mode, Kafka exporter) or Vector, so no custom code |
+| Kafka → stream ingest | pull | Kafka consumers poll from their stored offsets and catch up after a restart |
+| Inference gateway → Kafka (`nvgx.requests`) | push | Kafka producer |
+| Inference gateway, alerts → capture control | push | API call |
+| Capture control → agent | push | Down a gRPC stream that the agent opened (outbound only) |
+| Trace cutter → object storage | push | HTTP PUT to a pre-signed URL |
+| DCGM exporter ← GPUs | pull | `dcgm-exporter` polls the GPUs through DCGM/NVML |
+| DCGM exporter → Prometheus | pull | Prometheus scrapes `:9400/metrics` every 15 s |
+| Prometheus → join | pull | PromQL queries, or a periodic export to the lakehouse |
+| Object storage → lakehouse | pull | Batch `trace_processor` jobs read new trace files |
+| Scheduler → stream ingest | pull | Job allocations read from Slurm accounting or the Kubernetes API (or change data capture) |
+
+Nothing on the fleet side pulls from the GPU VMs except Prometheus scraping DCGM. If VMs must be
+outbound-only, the local collector can scrape `dcgm-exporter` on localhost and push to Prometheus with
+remote write instead.
+
+## 5. Design decisions
 
 **Reduce before Kafka.** FleetSink is the reduction step: ~4 MB/s of raw events per GPU become a profile
 of a few KB every 5 s. For 10,000 GPUs that's ~40 GB/s raw versus ~6 MB/s of profiles. Kafka carries only
@@ -120,7 +146,7 @@ thousands. Each agent would either read a shared partition and drop the other no
 own consumer group: thousands of consumers mostly reading messages that aren't theirs. A long-lived outbound
 stream per agent is direct, fast, and works behind NAT. The same service hands out pre-signed upload URLs.
 
-## 5. Analytics: joining GPUs with jobs
+## 6. Analytics: joining GPUs with jobs
 
 - **Job ↔ GPU map** from the scheduler: Slurm accounting (`sacct`, with `gres` GPU indices mapped to UUIDs)
   or Kubernetes (kubelet pod-resources API: pod → GPU UUIDs). Each row is
@@ -146,7 +172,7 @@ stream per agent is direct, fast, and works behind NAT. The same service hands o
 - **Outputs:** Grafana dashboards, alerts that can request a capture, and Perfetto links to the stored
   traces.
 
-## 6. Open questions
+## 7. Open questions
 
 - What ring size and data rate does the SDK sustain on an 8-GPU node, and how much RAM does it take?
 - Should we run one agent per node or one per GPU? The POC handled one GPU per node.
