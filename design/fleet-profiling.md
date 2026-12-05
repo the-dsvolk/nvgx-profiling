@@ -53,7 +53,9 @@ is too small for this GPU". This design aims to produce the second answer automa
 - Re-implementing DCGM device health metrics.
 - Streaming raw events to the fleet (~4 MB/s per GPU even at our light load).
 - CPU call-stack sampling or in-kernel instruction (PC) sampling: not provided by the SDK.
-- Cross-node correlation (NCCL, RDMA, network counters): a later phase.
+- Cross-node correlation (RDMA and network counters, aligning ranks' timelines): a later phase. Per-GPU NCCL
+  data is in scope: NCCL kernel time from the SDK (POC, [`poc/README.md`](../poc/README.md)) and per-window
+  collective stats from NCCL Inspector ([data design](data-design.md)).
 
 ## 4. DCGM vs. this design
 

@@ -1,4 +1,4 @@
-# System design diagram (draft v1.2)
+# System design diagram (draft v1.3)
 
 **Status:** working draft (2026-12-05). It extends the POC architecture in
 [fleet-profiling.md](fleet-profiling.md) §5 toward production, adding:
@@ -6,6 +6,7 @@
 - a node-local collector that carries profiles into Kafka;
 - request-triggered traces through a capture control service;
 - DCGM metrics via Prometheus;
+- NCCL collective stats from NCCL Inspector;
 - joins with job metadata in ClickHouse.
 
 Topics, partitions, table schemas and volume estimates are in the companion
@@ -47,6 +48,13 @@ excalidraw.com with drag and drop, or in the Excalidraw VS Code extension.
      call for profiles.
    - **Trace cutter**: on a capture command, it cuts the window `t0..t1` out of the ring buffer, writes a
      Perfetto file and uploads it to object storage. It then POSTs a pointer to the collector.
+   - **NCCL Inspector** (NCCL's profiler plugin, loaded into the workload process by NCCL) records each
+     collective: message size, algorithm and protocol, GPU-measured run time. It aggregates per 5 s window
+     (count, bytes, latency percentiles and slow-call share per size band) and hands that to ProfileSink,
+     which adds an `nccl` section to the profile. The raw per-collective JSON (~1.5 GB per 10 minutes,
+     *measured*, [results](../results/2026-11-22-nccl-tp2/README.md)) never leaves the node. ProfileSink
+     already counts NCCL kernel time from the SDK without any plugin; Inspector adds what kernels can't
+     show, mainly how much of that time is waiting for other ranks.
 6. **OpenTelemetry Collector or Vector** on `localhost:4318` batches and retries, keeps a
    disk-backed queue for outages, and authenticates to the fleet with mTLS. It forwards to the ingest
    gateway.
@@ -112,6 +120,7 @@ the diagram always point the way the data flows.
 | From → to | Mode | How |
 |---|---|---|
 | Ring buffers → nvgx-agent | pull | The agent takes a snapshot every 5 s |
+| NCCL Inspector → ProfileSink | push | Per-window stats handed to the agent on the same node (the exact hand-off is open) |
 | ProfileSink → local collector | push | HTTP POST over loopback (OTLP logs for the OpenTelemetry Collector, or our JSON as-is for Vector's `http_server` source) |
 | Local collector → ingest gateway | push | OTLP/HTTPS with mTLS; disk queue and retries on failure |
 | Ingest gateway → Kafka | push | Kafka producer; the gateway can be a stock OpenTelemetry Collector (gateway mode, Kafka exporter) or Vector, so no custom code |
@@ -197,6 +206,8 @@ stream per agent is direct, fast, and works behind NAT. The same service hands o
 ## 7. Open questions
 
 - What ring size and data rate does the SDK sustain on an 8-GPU node, and how much RAM does it take?
+- How does Inspector hand its per-window stats to the agent: Inspector's OTLP mode through the local
+  collector, or a small plugin writing to the agent over a local socket? Overhead target: < 3% on tokens/s.
 - Should we run one agent per node or one per GPU? The POC handled one GPU per node.
 - How should a capture cut a window from the live buffer? The exporter snapshots on a timer today, so this
   needs an on-demand snapshot hook in our fork.
