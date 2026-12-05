@@ -1,14 +1,19 @@
-# System design diagram (draft v0)
+# System design diagram (draft v1)
 
 **Status:** working draft (2026-12-04). It extends the POC architecture in
-[fleet-profiling.md](fleet-profiling.md) §5 toward production: Kafka transport, request-triggered traces,
-DCGM via Prometheus, and joins with job metadata. Only the items marked *measured* come from our runs;
-everything else is a proposal to discuss.
+[fleet-profiling.md](fleet-profiling.md) §5 toward production, adding:
+
+- a node-local collector that carries profiles into Kafka;
+- request-triggered traces through a capture control service;
+- DCGM metrics via Prometheus;
+- joins with job metadata.
+
+Only the items marked *measured* come from our runs; everything else is a proposal to discuss.
 
 ![nvgx-profiling system design](img/system-design.png)
 
-Editable source: [`img/system-design.excalidraw`](img/system-design.excalidraw) (open it on
-excalidraw.com with drag and drop, or in the Excalidraw VS Code extension).
+Editable source: [`img/system-design.excalidraw`](img/system-design.excalidraw). Open it on
+excalidraw.com with drag and drop, or in the Excalidraw VS Code extension.
 
 ## 1. On each GPU VM: from the GPU to the wire
 
@@ -19,39 +24,64 @@ excalidraw.com with drag and drop, or in the Excalidraw VS Code extension).
 3. The **`nvidia-nsight-perf` daemon** (root or `CAP_PERFMON`) collects CUDA and NVTX events and the GPU
    hardware trace.
 4. It writes them into **ring buffers in host RAM**. These buffers are circular: they always hold the last
-   N seconds and overwrite the oldest data. At ~4 MB/s per GPU (*measured*, light load) a 60 s window is
-   ~240 MB of RAM per GPU. The 60 s window is a proposal; it has to fit the agent's `--data-rate` bank
-   (the POC needed 32 MiB/s with NVTX rows).
-5. The **nvgx-agent** (our fork of `nvtrace_continuous_export`) turns a snapshot of the buffers into the
-   SDK's ~30 tables every 5 s and tags each process with its pod and `job_id`.
-6. Two outputs:
-   - **FleetSink**: the workload profile and verdict (as in the POC).
-   - **Trace cutter**: on a capture command, it cuts the window `t0..t1` out of the ring buffer and writes a
-     Perfetto file.
-7. A **sender** publishes profiles to Kafka (lz4, `acks=all`, local disk spool when Kafka is unreachable)
-   and uploads trace files to object storage.
+   N seconds and overwrite the oldest data.
+   - At ~4 MB/s per GPU (*measured*), a 60 s window is ~240 MB of RAM per GPU.
+   - The 60 s window is a proposal. It has to fit the agent's `--data-rate` bank (the POC needed 32 MiB/s
+     with NVTX rows).
+   - A 15–20 s window is enough for request captures and needs a quarter of the RAM.
+5. **The nvgx-agent process** (our fork of `nvtrace_continuous_export`) snapshots the buffers every 5 s into
+   the SDK's ~30 tables. Everything inside it is in-process: the SDK's table exporter calls the sinks'
+   methods (`AppendRow`, commit) directly, with no network involved.
+   - **FleetSink** (a C++ class, [`poc/agent/NvgxFleetSink.h`](../poc/agent/NvgxFleetSink.h)) turns each
+     snapshot into the workload profile and verdict, and tags processes with pod and `job_id`. Its
+     background sender thread POSTs the profile to the local collector. This is the agent's only network
+     call for profiles.
+   - **Trace cutter**: on a capture command, it cuts the window `t0..t1` out of the ring buffer, writes a
+     Perfetto file and uploads it to object storage. It then POSTs a pointer to the collector.
+6. **OpenTelemetry Collector** on `localhost:4318` (Vector would also work) batches and retries, keeps a
+   disk-backed queue for outages, and authenticates to the fleet with mTLS. It forwards to the ingest
+   gateway.
 
 **DCGM on every VM:** `dcgm-exporter` (`:9400`) exposes clocks, power, temperature, ECC/XID and NVLink
 per GPU, labelled with `gpu_uuid` and, on Kubernetes, the pod. Prometheus scrapes it every 15 s and
 remote-writes to long-term storage (Mimir or Thanos).
+
+### Where the 4 MB/s comes from
+
+It was measured: a 70 s capture of vLLM serving Qwen3-0.6B produced 291 MB of raw trace on one GPU
+([results](../results/2026-11-21-option-a-dgx-spark.md)). The rate follows the number of GPU events, not
+how busy the GPU is:
+
+- ~20,000 kernels/s (1.40 M in 70 s): decode runs as ~11.5 ms steps of tiny kernels;
+- per kernel, a link from the CPU call to the GPU work (1.41 M), plus 186 k CUDA driver calls;
+- GPU counters at ~1 kHz.
+
+That's roughly 200 bytes per kernel, uncompressed (the zipped export was 67 MB, ~1 MB/s). Workloads with
+large kernels, such as training, should produce much less. The raw stream only fills the RAM ring buffer;
+it never crosses the network.
 
 ## 2. Request-triggered tracing (tail-based)
 
 Because the ring buffer is always on, we can decide whether to keep a trace **after** a request ends.
 Normal requests cost nothing to upload.
 
-1. The gateway gives each request a `request_id`; vLLM opens an NVTX range carrying it.
-2. When the request ends, the gateway logs it to `nvgx.requests` (TTFT, latency, node, GPU).
-3. When a request misses its SLO, is in the 1% sample, or carries an `x-nvgx-trace` header, the gateway
-   publishes `{node, gpu, t0, t1, request_id}` to `nvgx.capture-cmds`, keyed by node. Alerts from analytics
-   can publish there too (anomaly-triggered capture, design §9).
-4. The agent on that node cuts `[t0 − margin, t1]` from the ring buffer, writes a Perfetto file and uploads it.
-5. The agent then publishes a pointer and metadata to `nvgx.trace-files` (claim-check pattern). Kafka
-   messages should stay under ~1 MB (the broker default), while trace files are tens of MB (*measured*:
-   67 MB zip for 70 s).
+1. The gateway gives each request a `request_id`; vLLM opens an NVTX range carrying it. When the request
+   ends, the gateway logs it to `nvgx.requests` (TTFT, latency, node, GPU).
+2. When a request misses its SLO, falls in the 1% sample or carries an `x-nvgx-trace` header, the gateway
+   asks **capture control** for `{node, gpu, t0, t1, request_id}`. Alerts from analytics call the same API
+   (anomaly-triggered capture, design §9).
+3. Capture control pushes the command down that agent's **outbound gRPC stream**. Each agent opens the
+   stream at start-up and keeps it open, so nodes need no inbound ports and work behind NAT. Delivery takes
+   milliseconds.
+4. The agent cuts `[t0 − margin, t1]` from the ring buffer and writes a Perfetto file. It uploads the file
+   to a **pre-signed object storage URL** that capture control sends along with the command, so agents hold
+   no storage credentials.
+5. The agent then sends a pointer and metadata through the collector to `nvgx.trace-files` (claim-check
+   pattern). Kafka messages should stay under ~1 MB (the broker default), and trace files are tens of MB
+   (*measured*: 67 MB zip for 70 s).
 
-Open: the capture has to arrive before the window falls out of the buffer, so the maximum trigger delay is
-the ring size minus the request duration. Long training steps need a bigger ring or capture on a step
+Open: the command has to arrive before the window falls out of the buffer, so the maximum trigger delay
+is the ring size minus the request duration. Long training steps need a bigger ring or a capture on a step
 boundary.
 
 ## 3. Kafka topics
@@ -59,14 +89,41 @@ boundary.
 | Topic | Key | Content | Producer → consumer |
 |---|---|---|---|
 | `nvgx.requests` | `request_id` | Per-request TTFT, latency, node, GPU | gateway → ingest |
-| `nvgx.capture-cmds` | node | Capture window and reason | gateway, alerts → agents |
-| `nvgx.profiles` | `gpu_uuid` | Workload profile every 5 s | agents → ingest |
-| `nvgx.trace-files` | `gpu_uuid` | Object storage URL plus metadata | agents → ingest, trace analyzer |
+| `nvgx.profiles` | `gpu_uuid` | Workload profile every 5 s | ingest gateway → stream ingest |
+| `nvgx.trace-files` | `gpu_uuid` | Object storage URL plus metadata | ingest gateway → stream ingest, trace analyzer |
 
-## 4. Analytics: joining GPUs with jobs
+Only fleet-side services talk to Kafka: the inference gateway and the ingest gateway produce, analytics
+consumes. GPU VMs never connect to the brokers.
 
-- **Job ↔ GPU map** from the scheduler: Slurm accounting (`sacct`, `gres` GPU indices mapped to UUIDs) or
-  Kubernetes (kubelet pod-resources API: pod → GPU UUIDs). Each row is
+## 4. Design decisions
+
+**Reduce before Kafka.** FleetSink is the reduction step: ~4 MB/s of raw events per GPU become a profile
+of a few KB every 5 s. For 10,000 GPUs that's ~40 GB/s raw versus ~6 MB/s of profiles. Kafka carries only
+the reduced data, so it sits after FleetSink by design. Its job is to decouple the fleet-side consumers
+(storage, live dashboard, alerting, replay), not to carry raw data.
+
+**Local collector instead of agents writing to Kafka.** Agents producing to Kafka directly would mean:
+
+- every VM needs network access to the brokers, plus credentials and access rules;
+- a Kafka client inside the C++ fork;
+- thousands of producer connections.
+
+With a collector:
+
+- the agent keeps the POC's plain HTTP POST to localhost and never knows about Kafka;
+- the collector supplies batching, retry, a disk queue and mTLS without new C++ code;
+- the ingest gateway checks the schema, stamps the node's identity and is the only path into Kafka;
+- the Kafka topology can change without touching the nodes.
+
+**Capture commands through a control service, not Kafka.** Kafka is poor at addressing one node out of
+thousands. Each agent would either read a shared partition and drop the other nodes' messages, or need its
+own consumer group: thousands of consumers mostly reading messages that aren't theirs. A long-lived outbound
+stream per agent is direct, fast, and works behind NAT. The same service hands out pre-signed upload URLs.
+
+## 5. Analytics: joining GPUs with jobs
+
+- **Job ↔ GPU map** from the scheduler: Slurm accounting (`sacct`, with `gres` GPU indices mapped to UUIDs)
+  or Kubernetes (kubelet pod-resources API: pod → GPU UUIDs). Each row is
   `job_id, node, gpu_uuid, t_start, t_end, model, version, team`.
 - **Stream ingest** (Flink or similar) validates and dedupes, and adds `job_id` with a lookup join on the
   map. Profiles that the agent already tagged are cross-checked.
@@ -86,16 +143,18 @@ boundary.
     it points at software.
   - DCGM shows thermal or power throttling, XID errors or NVLink errors.
   - A noisy neighbour: another process shares the GPU in the same window.
-- **Outputs:** Grafana dashboards, alerts that can trigger an automatic capture, and Perfetto links to the
-  stored traces.
+- **Outputs:** Grafana dashboards, alerts that can request a capture, and Perfetto links to the stored
+  traces.
 
-## 5. Open questions
+## 6. Open questions
 
 - What ring size and data rate does the SDK sustain on an 8-GPU node, and how much RAM does it take?
 - Should we run one agent per node or one per GPU? The POC handled one GPU per node.
 - How should a capture cut a window from the live buffer? The exporter snapshots on a timer today, so this
   needs an on-demand snapshot hook in our fork.
-- Is the gateway the right place for the SLO decision, or should a central trigger service consume
-  `nvgx.requests` and own the policy?
+- Is the gateway the right place for the SLO decision, or should capture control consume `nvgx.requests`
+  and own the policy?
+- Collector choice: OpenTelemetry Collector (OTLP, already common for metrics) or Vector. Should it also
+  scrape `dcgm-exporter` locally, instead of Prometheus scraping every VM?
 - Retention: object storage TTL (30 d proposed), Kafka retention (7 d proposed), and lakehouse
   partitioning by day and cluster.
