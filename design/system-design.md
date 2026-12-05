@@ -1,4 +1,4 @@
-# System design diagram (draft v1)
+# System design diagram (draft v1.1)
 
 **Status:** working draft (2026-12-04). It extends the POC architecture in
 [fleet-profiling.md](fleet-profiling.md) §5 toward production, adding:
@@ -29,10 +29,16 @@ excalidraw.com with drag and drop, or in the Excalidraw VS Code extension.
    - The 60 s window is a proposal. It has to fit the agent's `--data-rate` bank (the POC needed 32 MiB/s
      with NVTX rows).
    - A 15–20 s window is enough for request captures and needs a quarter of the RAM.
-5. **The nvgx-agent process** (our fork of `nvtrace_continuous_export`) snapshots the buffers every 5 s into
-   the SDK's ~30 tables. Everything inside it is in-process: the SDK's table exporter calls the sinks'
-   methods (`AppendRow`, commit) directly, with no network involved.
-   - **FleetSink** (a C++ class, [`poc/agent/NvgxFleetSink.h`](../poc/agent/NvgxFleetSink.h)) turns each
+5. **The nvgx-agent process** (our fork of `nvtrace_continuous_export`) pulls a snapshot of the buffers every
+   5 s. The SDK's **TableExporter** turns it into ~30 normalized tables and hands them to a **TeeSink**, which
+   fans each snapshot out to two sinks. Everything inside the agent is in-process: the exporter calls the
+   sinks' methods (`AppendRow`, commit) directly, with no network involved.
+   - **DuckDbTableSink** (NVIDIA's, unchanged) writes every table row to a local DuckDB file. That gives
+     full-detail local history for debugging, but the file grows fast: 6 GB/hour with NVTX rows in the POC,
+     and per-snapshot export time crept from 0.1–0.6 s to 2.8–3.8 s after an hour, close to the 5 s budget.
+     In the fleet it should be optional, or rotated with a size cap. ProfileSink doesn't need it.
+   - **ProfileSink** (our C++ class; named `FleetSink` in the POC code,
+     [`poc/agent/NvgxFleetSink.h`](../poc/agent/NvgxFleetSink.h)) turns each
      snapshot into the workload profile and verdict, and tags processes with pod and `job_id`. Its
      background sender thread POSTs the profile to the local collector. This is the agent's only network
      call for profiles.
@@ -103,7 +109,7 @@ the diagram always point the way the data flows.
 | From → to | Mode | How |
 |---|---|---|
 | Ring buffers → nvgx-agent | pull | The agent takes a snapshot every 5 s |
-| FleetSink → local collector | push | HTTP POST over loopback (OTLP logs for the OpenTelemetry Collector, or our JSON as-is for Vector's `http_server` source) |
+| ProfileSink → local collector | push | HTTP POST over loopback (OTLP logs for the OpenTelemetry Collector, or our JSON as-is for Vector's `http_server` source) |
 | Local collector → ingest gateway | push | OTLP/HTTPS with mTLS; disk queue and retries on failure |
 | Ingest gateway → Kafka | push | Kafka producer; the gateway can be a stock OpenTelemetry Collector (gateway mode, Kafka exporter) or Vector, so no custom code |
 | Kafka → stream ingest | pull | Kafka consumers poll from their stored offsets and catch up after a restart |
@@ -123,9 +129,9 @@ remote write instead.
 
 ## 5. Design decisions
 
-**Reduce before Kafka.** FleetSink is the reduction step: ~4 MB/s of raw events per GPU become a profile
+**Reduce before Kafka.** ProfileSink is the reduction step: ~4 MB/s of raw events per GPU become a profile
 of a few KB every 5 s. For 10,000 GPUs that's ~40 GB/s raw versus ~6 MB/s of profiles. Kafka carries only
-the reduced data, so it sits after FleetSink by design. Its job is to decouple the fleet-side consumers
+the reduced data, so it sits after ProfileSink by design. Its job is to decouple the fleet-side consumers
 (storage, live dashboard, alerting, replay), not to carry raw data.
 
 **Local collector instead of agents writing to Kafka.** Agents producing to Kafka directly would mean:
