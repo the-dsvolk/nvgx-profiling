@@ -1,12 +1,15 @@
-# System design diagram (draft v1.1)
+# System design diagram (draft v1.2)
 
-**Status:** working draft (2026-12-04). It extends the POC architecture in
+**Status:** working draft (2026-12-05). It extends the POC architecture in
 [fleet-profiling.md](fleet-profiling.md) §5 toward production, adding:
 
 - a node-local collector that carries profiles into Kafka;
 - request-triggered traces through a capture control service;
 - DCGM metrics via Prometheus;
-- joins with job metadata.
+- joins with job metadata in ClickHouse.
+
+Topics, partitions, table schemas and volume estimates are in the companion
+[data design](data-design.md).
 
 Only the items marked *measured* come from our runs; everything else is a proposal to discuss.
 
@@ -94,12 +97,12 @@ boundary.
 
 | Topic | Key | Content | Producer → consumer |
 |---|---|---|---|
-| `nvgx.requests` | `request_id` | Per-request TTFT, latency, node, GPU | gateway → ingest |
-| `nvgx.profiles` | `gpu_uuid` | Workload profile every 5 s | ingest gateway → stream ingest |
-| `nvgx.trace-files` | `gpu_uuid` | Object storage URL plus metadata | ingest gateway → stream ingest, trace analyzer |
+| `nvgx.requests` | `gpu_uuid` | Per-request TTFT, latency, node, GPU | inference gateway → ClickHouse |
+| `nvgx.profiles` | `gpu_uuid` | Workload profile every 5 s | ingest gateway → ClickHouse |
+| `nvgx.trace-files` | `gpu_uuid` | Object storage URL plus metadata | ingest gateway → ClickHouse, trace analyzer |
 
-Only fleet-side services talk to Kafka: the inference gateway and the ingest gateway produce, analytics
-consumes. GPU VMs never connect to the brokers.
+Only fleet-side services talk to Kafka: the inference gateway and the ingest gateway produce, ClickHouse
+consumes. GPU VMs never connect to the brokers. Partition counts and retention: [data design §2](data-design.md#2-kafka-topics).
 
 ## 4. Push or pull, arrow by arrow
 
@@ -112,16 +115,16 @@ the diagram always point the way the data flows.
 | ProfileSink → local collector | push | HTTP POST over loopback (OTLP logs for the OpenTelemetry Collector, or our JSON as-is for Vector's `http_server` source) |
 | Local collector → ingest gateway | push | OTLP/HTTPS with mTLS; disk queue and retries on failure |
 | Ingest gateway → Kafka | push | Kafka producer; the gateway can be a stock OpenTelemetry Collector (gateway mode, Kafka exporter) or Vector, so no custom code |
-| Kafka → stream ingest | pull | Kafka consumers poll from their stored offsets and catch up after a restart |
+| Kafka → ClickHouse | pull | Kafka table engine consumers poll from their stored offsets and catch up after a restart; materialized views write the rows into MergeTree tables |
 | Inference gateway → Kafka (`nvgx.requests`) | push | Kafka producer |
 | Inference gateway, alerts → capture control | push | API call |
 | Capture control → agent | push | Down a gRPC stream that the agent opened (outbound only) |
 | Trace cutter → object storage | push | HTTP PUT to a pre-signed URL |
 | DCGM exporter ← GPUs | pull | `dcgm-exporter` polls the GPUs through DCGM/NVML |
 | DCGM exporter → Prometheus | pull | Prometheus scrapes `:9400/metrics` every 15 s |
-| Prometheus → join | pull | PromQL queries, or a periodic export to the lakehouse |
-| Object storage → lakehouse | pull | Batch `trace_processor` jobs read new trace files |
-| Scheduler → stream ingest | pull | Job allocations read from Slurm accounting or the Kubernetes API (or change data capture) |
+| Prometheus → ClickHouse | pull | An export job runs PromQL every minute and inserts the samples into `dcgm` |
+| Object storage → ClickHouse | pull | Batch `trace_processor` jobs read new trace files and insert per-trace tables |
+| Scheduler → ClickHouse | push | A sync job reads Slurm accounting or the Kubernetes API and inserts allocation changes into `jobs` every 30 s |
 
 Nothing on the fleet side pulls from the GPU VMs except Prometheus scraping DCGM. If VMs must be
 outbound-only, the local collector can scrape `dcgm-exporter` on localhost and push to Prometheus with
@@ -133,6 +136,17 @@ remote write instead.
 of a few KB every 5 s. For 10,000 GPUs that's ~40 GB/s raw versus ~6 MB/s of profiles. Kafka carries only
 the reduced data, so it sits after ProfileSink by design. Its job is to decouple the fleet-side consumers
 (storage, live dashboard, alerting, replay), not to carry raw data.
+
+**ClickHouse instead of a stream processor plus lakehouse.** Profiles arrive already reduced, so there's
+no heavy stream processing left to do. ClickHouse covers what Flink would have done:
+
+- it reads Kafka itself (Kafka table engine), with no separate consumer service;
+- materialized views parse each message and add `job_id` with a lookup in a range dictionary built from
+  the scheduler's allocations;
+- `ReplacingMergeTree` removes the duplicates that at-least-once delivery produces.
+
+It's also the query engine, so one system replaces Flink plus Iceberg and Trino. Data lives on disk as
+compressed columns, not in memory: recent parts on local NVMe, older parts moved to S3 by TTL rules.
 
 **Local collector instead of agents writing to Kafka.** Agents producing to Kafka directly would mean:
 
@@ -157,10 +171,12 @@ stream per agent is direct, fast, and works behind NAT. The same service hands o
 - **Job ↔ GPU map** from the scheduler: Slurm accounting (`sacct`, with `gres` GPU indices mapped to UUIDs)
   or Kubernetes (kubelet pod-resources API: pod → GPU UUIDs). Each row is
   `job_id, node, gpu_uuid, t_start, t_end, model, version, team`.
-- **Stream ingest** (Flink or similar) validates and dedupes, and adds `job_id` with a lookup join on the
-  map. Profiles that the agent already tagged are cross-checked.
-- **Lakehouse** (Iceberg + Trino, or ClickHouse) tables: profiles, requests, jobs, DCGM, and per-trace
-  tables produced by `trace_processor` SQL over the stored Perfetto files.
+- **ClickHouse ingest:** Kafka engine tables and materialized views parse each message and add `job_id`
+  with `dictGet` on a `RANGE_HASHED` dictionary over the map (`gpu_uuid` + time). Profiles that the agent
+  already tagged are cross-checked.
+- **ClickHouse tables** (3 replicas): profiles, kernel_stats, requests, jobs, DCGM, trace_files and
+  per-job rollups, plus per-trace tables produced by `trace_processor` SQL over the stored Perfetto files.
+  Schemas: [data design §3](data-design.md#3-clickhouse-tables).
 - **Join key everywhere: `gpu_uuid` + time inside the job's allocation window.** This gives a per-job GPU
   timeline: DCGM shows how busy and healthy each GPU was, and the profiles show which phase and kernels used
   it and why.
@@ -188,5 +204,6 @@ stream per agent is direct, fast, and works behind NAT. The same service hands o
   and own the policy?
 - Collector choice: OpenTelemetry Collector (OTLP, already common for metrics) or Vector. Should it also
   scrape `dcgm-exporter` locally, instead of Prometheus scraping every VM?
-- Retention: object storage TTL (30 d proposed), Kafka retention (7 d proposed), and lakehouse
-  partitioning by day and cluster.
+- Retention: object storage TTL (30 d proposed), Kafka retention (7 d proposed), ClickHouse TTLs per
+  table (proposals in [data design §3](data-design.md#3-clickhouse-tables)).
+- ClickHouse self-hosted (with Keeper) or ClickHouse Cloud?
