@@ -20,7 +20,8 @@ an estimate.
 
 ![nvgx-profiling data design](img/data-design.png)
 
-Interactive version (pan, zoom, edit in the browser): <https://the-dsvolk.github.io/nvgx-profiling/data-design.html>.
+Interactive version (pan, zoom, edit in the browser): <https://the-dsvolk.github.io/nvgx-profiling/design/img/data-design.html>
+(all diagrams: <https://the-dsvolk.github.io/nvgx-profiling/design/>).
 Editable source: [`img/data-design.excalidraw`](img/data-design.excalidraw).
 
 ## 1. Exact flow

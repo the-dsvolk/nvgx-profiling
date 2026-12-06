@@ -16,7 +16,8 @@ Only the items marked *measured* come from our runs; everything else is a propos
 
 ![nvgx-profiling system design](img/system-design.png)
 
-Interactive version (pan, zoom, edit in the browser): <https://the-dsvolk.github.io/nvgx-profiling/system-design.html>.
+Interactive version (pan, zoom, edit in the browser): <https://the-dsvolk.github.io/nvgx-profiling/design/img/system-design.html>
+(all diagrams: <https://the-dsvolk.github.io/nvgx-profiling/design/>).
 Editable source: [`img/system-design.excalidraw`](img/system-design.excalidraw). Open it on
 excalidraw.com with drag and drop, or in the Excalidraw VS Code extension.
 
