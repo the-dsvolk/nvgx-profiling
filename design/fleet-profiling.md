@@ -53,7 +53,9 @@ is too small for this GPU". This design aims to produce the second answer automa
 - Re-implementing DCGM device health metrics.
 - Streaming raw events to the fleet (~4 MB/s per GPU even at our light load).
 - CPU call-stack sampling or in-kernel instruction (PC) sampling: not provided by the SDK.
-- Cross-node correlation (NCCL, RDMA, network counters): a later phase.
+- Cross-node correlation (RDMA and network counters, aligning ranks' timelines): a later phase. Per-GPU NCCL
+  data is in scope: NCCL kernel time from the SDK (POC, [`poc/README.md`](../poc/README.md)) and per-window
+  collective stats from NCCL Inspector ([data design](data-design.md)).
 
 ## 4. DCGM vs. this design
 
@@ -78,11 +80,14 @@ GPU node                                                                     Fle
 │ nvgx-agent (fork of nvtrace_continuous_export)                   │  HTTPS │ store (columnar)          │
 │   snapshot every 30 s ─► TableExporter (SDK, ~30 tables)         │  /OTLP │ regression + anomaly jobs │
 │                         ─► TeeSink ─┬─► DuckDbTableSink (local)  │ ─────► │ DCGM join (GPU UUID, time)│
-│                                     └─► FleetSink                │        │ UI: profiles, verdicts,   │
+│                                     └─► ProfileSink              │        │ UI: profiles, verdicts,   │
 │                                          ├ WorkloadProfile ──────┼──────► │     Perfetto links        │
 │                                          └ trigger ─► snapshot ──┼──────► │ object storage (snapshots)│
 └──────────────────────────────────────────────────────────────────┘        └───────────────────────────┘
 ```
+
+Production-oriented draft with Kafka, request-triggered traces, DCGM via Prometheus and job joins:
+[system-design.md](system-design.md).
 
 ### 5.1 Why extend NVIDIA's exporter
 
@@ -99,11 +104,14 @@ unit we want to summarise.
 | Option | Verdict |
 |---|---|
 | A. Run the stock exporter, sidecar reads DuckDB | Fastest to try, but DuckDB is single-writer and Parquet appears only at shutdown: awkward for live data |
-| **B. Fork the exporter, add `FleetSink` (and a `TeeSink`)** | **Chosen.** Reuses NVIDIA's data model; small, contained change; follows SDK upgrades; could be proposed upstream |
+| **B. Fork the exporter, add `ProfileSink` (and a `TeeSink`)** | **Chosen.** Reuses NVIDIA's data model; small, contained change; follows SDK upgrades; could be proposed upstream |
 | C. Own consumer on `nvtrace-client` observers | Lowest latency, but re-implements correlation on a beta API |
 | D. Batch upload of trace files | Simple, not live |
 
-### 5.2 FleetSink behaviour
+### 5.2 ProfileSink behaviour
+
+Called `FleetSink` in the POC code ([`poc/agent/NvgxFleetSink.h`](../poc/agent/NvgxFleetSink.h)); renamed
+because it summarizes the snapshot and doesn't talk to the fleet itself.
 
 - Buffers the rows of the current snapshot transaction in memory (only the columns the profile needs).
 - On `Commit…`: computes the `WorkloadProfile` (§6), evaluates triggers (§9), and **hands the result to a
@@ -212,7 +220,7 @@ The fleet dashboard updates in near real time; its lag is set mainly by the snap
 | < 1 s | needs a direct consumer of the SDK's provider buffers (option C in §5.1), e.g. a counters-only fast lane | Not needed so far |
 
 **Measured in the POC** ([`poc/`](../poc/README.md), 2026-11-22, vLLM under a varying load loop): each 5 s
-snapshot is exported to DuckDB and FleetSink in 100–600 ms, and the profile reaches the fleet service
+snapshot is exported to DuckDB and ProfileSink in 100–600 ms, and the profile reaches the fleet service
 **0.06–0.3 s (idle) to 0.9–1.8 s (under load) after the window ends**. So the newest dashboard data is at
 most ~7 s old, inside the 5–10 s target. The live per-family split matched the offline Perfetto analysis of
 the same benchmark (GEMM 50% / FlashAttention 43% vs. 50.9% / 42.6%).
@@ -263,7 +271,7 @@ metrics) with a 5 s refresh is the off-the-shelf alternative.
 | | Milestone | Proves | Status |
 |---|---|---|---|
 | M0 | **Offline prototype:** compute the workload profile in Python from an existing capture (DuckDB from `nvtrace_continuous_export`, or the Perfetto trace via `trace_processor`) | The signals and verdict are computable and useful, no C++ yet | Skipped: went straight to M1 |
-| M1 | `FleetSink` + `TeeSink` in a fork of `nvtrace_continuous_export`, on DGX Spark | Live per-snapshot profiles within the time budget | **POC working** ([`poc/`](../poc/README.md)) |
+| M1 | `ProfileSink` (POC name `FleetSink`) + `TeeSink` in a fork of `nvtrace_continuous_export`, on DGX Spark | Live per-snapshot profiles within the time budget | **POC working** ([`poc/`](../poc/README.md)) |
 | M2 | Minimal fleet receiver and one view: GPU time by phase and kernel family over time, with the verdict | End to end | **POC working**: Python stdlib + SQLite + SSE dashboard on a Mac |
 | M3 | Triggers and snapshot upload | Root cause in Perfetto from a fleet alert | – |
 | M4 | DCGM join | Health + workload in one place | – |
