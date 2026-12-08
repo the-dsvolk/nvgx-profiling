@@ -6,7 +6,8 @@
 For every design/img/<name>.excalidraw, writes design/img/<name>.html: a small page that embeds the
 scene and loads the shared Excalidraw editor from design/editor/. Also writes design/index.html, a list
 of the diagrams with their PNG previews. Run it after changing a diagram and commit the results;
-GitHub Pages serves them from main at https://the-dsvolk.github.io/nvgx-profiling/design/.
+GitHub Pages serves them from main at https://the-dsvolk.github.io/nvgx-profiling/design/
+(the site root, index.html in the repo root, redirects there).
 """
 import html
 import json
