@@ -4,6 +4,8 @@
 [NVIDIA Nsight Perf SDK for AI](https://github.com/NVIDIA/nsight-perf-sdk-for-ai) (Beta Preview),
 NVIDIA's always-on, low-overhead GPU/CUDA tracing SDK, running on **NVIDIA DGX Spark (GB10)**.
 
+**Site:** <https://the-dsvolk.github.io/nvgx-profiling/>: interactive system and data design diagrams.
+
 > Personal experiments. Not affiliated with, endorsed by, or supported by NVIDIA.
 > NVIDIA, Nsight, DGX and CUDA are trademarks of NVIDIA Corporation.
 
@@ -27,7 +29,12 @@ Annotated Perfetto views of real traces (GPU utilization, kernels, CUDA graphs, 
 ## Design
 
 Proposal for fleet-wide continuous GPU profiling built on the SDK, going beyond DCGM-style device metrics:
-[`design/fleet-profiling.md`](design/fleet-profiling.md).
+[`design/fleet-profiling.md`](design/fleet-profiling.md). Toward production:
+[`design/system-design.md`](design/system-design.md) (ring buffers → local collector → Kafka → ClickHouse,
+capture control, DCGM) and [`design/data-design.md`](design/data-design.md) (topics, tables, volumes).
+
+Browse the diagrams (pan, zoom, edit in the browser) on GitHub Pages:
+<https://the-dsvolk.github.io/nvgx-profiling/design/>.
 
 ## Setup
 
@@ -166,6 +173,7 @@ Then, on the laptop:
 
 ## Links
 
+- Project site (design diagrams): <https://the-dsvolk.github.io/nvgx-profiling/>
 - SDK: <https://github.com/NVIDIA/nsight-perf-sdk-for-ai>
   (components: `nvtrace-client`, `nvtrace-tools`, `nvtrace-samples-cuda`, `nsight-perf-daemon`)
 - Service docs and Linux install guide: <https://github.com/NVIDIA/nsight-perf-daemon>
