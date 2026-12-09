@@ -1,6 +1,6 @@
-# System design diagram (draft v1.3)
+# System design diagram (draft v1.5)
 
-**Status:** working draft (2026-12-05). It extends the POC architecture in
+**Status:** working draft (2026-12-05; v1.4 2026-12-08 numbers the three data sources; v1.5 makes DCGM telemetry-only). It extends the POC architecture in
 [fleet-profiling.md](fleet-profiling.md) §5 toward production, adding:
 
 - a node-local collector that carries profiles into Kafka;
@@ -20,6 +20,30 @@ Interactive version (pan, zoom, edit in the browser): <https://the-dsvolk.github
 (all diagrams: <https://the-dsvolk.github.io/nvgx-profiling/design/>).
 Editable source: [`img/system-design.excalidraw`](img/system-design.excalidraw). Open it on
 excalidraw.com with drag and drop, or in the Excalidraw VS Code extension.
+
+## Three data sources
+
+The numbered badges on the diagram show which source passes through each box; the legend panel at
+the bottom names them.
+
+| # | Source | Collector and rate | Raw, per GPU | What leaves the node |
+|---|---|---|---|---|
+| 1 | Device telemetry (DCGM / NVML): power, clocks, throttle, ECC / XID | DCGM exporter on every VM (telemetry fields only), Prometheus pulls every 15 s | ~48 B/s | All of it (small) |
+| 2 | Hardware counters (PM sampling): SM, tensor, DRAM, NVLink activity | Perf SDK in the perf daemon, the only PM reader; ~1 kHz (*measured*), into the ring buffer | ~800 KB/s (50 metrics assumed) | Avg / p95 / max per 5 s, inside the profile |
+| 3 | Traces (CUPTI / Blackwell HW trace): kernels, copies, CUDA API, NVTX | Perf SDK, event-driven, ~20k kernels/s (*measured*) | ~4 MB/s (*measured*) | Kernel stats inside the profile; raw only as on-demand captures |
+
+NCCL Inspector stats ride inside the profile, and scheduler job data is join context in ClickHouse;
+neither is a GPU data source.
+
+**One owner for the PM counters.** DCGM can read two different things: device telemetry through
+NVML (`DCGM_FI_DEV_*`: driver state and board sensors, shareable, nearly free) and PM hardware
+counters through its profiling module (`DCGM_FI_PROF_*`, IDs 1001+, the same counters the Perf SDK
+and CUPTI read). Only one reader can own the PM counters on a GPU at a time. The perf daemon owns
+them on every node, so `dcgm-exporter` runs with a field list that has no `DCGM_FI_PROF_*` fields.
+Whole-GPU SM, tensor and DRAM activity comes from the profiles instead. DCGM's telemetry is not
+affected, because NVML does not touch the PM counters. An ad hoc Nsight Compute or CUPTI session on a
+node needs the daemon to release the counters first, the same way `dcgmi profile --pause` releases
+them from DCGM.
 
 ## 1. On each GPU VM: from the GPU to the wire
 
@@ -61,9 +85,11 @@ excalidraw.com with drag and drop, or in the Excalidraw VS Code extension.
    disk-backed queue for outages, and authenticates to the fleet with mTLS. It forwards to the ingest
    gateway.
 
-**DCGM on every VM:** `dcgm-exporter` (`:9400`) exposes clocks, power, temperature, ECC/XID and NVLink
-per GPU, labelled with `gpu_uuid` and, on Kubernetes, the pod. Prometheus scrapes it every 15 s and
-remote-writes to long-term storage (Mimir or Thanos).
+**DCGM on every VM:** `dcgm-exporter` (`:9400`) exposes telemetry fields only (`DCGM_FI_DEV_*`):
+clocks, power, temperature, throttle reasons, ECC/XID and NVLink errors per GPU. Its profiling fields
+are off (see "One owner for the PM counters" above). Each GPU is labelled with `gpu_uuid` and, on
+Kubernetes, the pod. Prometheus scrapes it every 15 s and remote-writes to long-term storage (Mimir or
+Thanos).
 
 ### Where the 4 MB/s comes from
 
