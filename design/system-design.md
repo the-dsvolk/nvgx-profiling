@@ -1,6 +1,6 @@
-# System design diagram (draft v1.3)
+# System design diagram (draft v1.4)
 
-**Status:** working draft (2026-12-05). It extends the POC architecture in
+**Status:** working draft (2026-12-05; v1.4 2026-12-08 numbers the three data sources). It extends the POC architecture in
 [fleet-profiling.md](fleet-profiling.md) §5 toward production, adding:
 
 - a node-local collector that carries profiles into Kafka;
@@ -20,6 +20,20 @@ Interactive version (pan, zoom, edit in the browser): <https://the-dsvolk.github
 (all diagrams: <https://the-dsvolk.github.io/nvgx-profiling/design/>).
 Editable source: [`img/system-design.excalidraw`](img/system-design.excalidraw). Open it on
 excalidraw.com with drag and drop, or in the Excalidraw VS Code extension.
+
+## Three data sources
+
+The numbered badges on the diagram show which source passes through each box; the legend panel at
+the bottom names them.
+
+| # | Source | Collector and rate | Raw, per GPU | What leaves the node |
+|---|---|---|---|---|
+| 1 | Device telemetry (DCGM / NVML): power, clocks, throttle, ECC / XID | DCGM exporter on every VM, Prometheus pulls every 15 s | ~48 B/s | All of it (small) |
+| 2 | Hardware counters (PM sampling): SM, tensor, DRAM, NVLink activity | Perf SDK, ~1 kHz (*measured*), into the ring buffer | ~800 KB/s (50 metrics assumed) | Avg / p95 / max per 5 s, inside the profile |
+| 3 | Traces (CUPTI / Blackwell HW trace): kernels, copies, CUDA API, NVTX | Perf SDK, event-driven, ~20k kernels/s (*measured*) | ~4 MB/s (*measured*) | Kernel stats inside the profile; raw only as on-demand captures |
+
+NCCL Inspector stats ride inside the profile, and scheduler job data is join context in ClickHouse;
+neither is a GPU data source.
 
 ## 1. On each GPU VM: from the GPU to the wire
 
