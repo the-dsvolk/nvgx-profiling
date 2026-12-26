@@ -1,14 +1,16 @@
-# OpenTelemetry export design (draft v0.1)
+# OpenTelemetry export design (draft v0.2)
 
-**Status:** for review (2026-12-25). Nothing here is implemented yet; the POC still POSTs one JSON
-profile per 5 s window (see [system design](system-design.md) §4 and
-[`poc/agent/NvgxFleetSink.h`](../poc/agent/NvgxFleetSink.h)).
+**Status:** for review (v0.2, 2026-12-25: spool-directory handoff instead of HTTP POST). Nothing here
+is implemented yet; the POC still POSTs one JSON profile per 5 s window (see [system design](system-design.md) §4
+and [`poc/agent/NvgxFleetSink.h`](../poc/agent/NvgxFleetSink.h)).
 
 This document proposes changing what ProfileSink sends from **one JSON blob per window** to
-**OpenTelemetry (OTLP) metrics plus one small log record per window**, and shipping them the same way
-NVIDIA Fleet Intelligence ships its node telemetry: node agent → local OTLP endpoint → gateway → backend.
-It covers the transport, the attributes, the metric list, the per-kernel histograms, the log record, and
-what changes in the [system](system-design.md) and [data](data-design.md) designs.
+**OpenTelemetry (OTLP) metrics plus one small log record per window**, and shipping them the way NVIDIA
+Fleet Intelligence ships its node telemetry: node agent → local OpenTelemetry Collector → gateway →
+backend. One difference at the first hop: the agent hands data to the local collector through a **spool
+directory** instead of sending OTLP over HTTP (§2). It covers the transport, the attributes, the metric
+list, the per-kernel histograms, the log record, and what changes in the [system](system-design.md) and
+[data](data-design.md) designs.
 
 Only the field list comes from the current code. Volumes are estimates to check against a POC run.
 
@@ -33,27 +35,123 @@ Only the field list comes from the current code. Volumes are estimates to check 
 
 ## 2. Transport
 
+ProfileSink (C++, inside the agent) and the OpenTelemetry Collector (Go, the stock `otelcol-contrib`
+binary, configuration only) are separate processes. **They exchange data through a spool directory, not
+over the network:** ProfileSink writes one OTLP JSON file per window, and the collector tails the
+directory with the contrib `otlpjsonfile` receiver.
+
 ```text
-GPU VM                                                       Fleet side
-┌──────────────────────────────────────────────┐            ┌──────────────────────────────────────┐
-│ nvgx-agent (ProfileSink)                     │            │ ingest gateway (otelcol, gateway mode)│
-│   every 5 s: OTLP/JSON POST over loopback ───┼─┐          │   auth, schema checks, node identity  │
-│                                              │ │          │        │                              │
-│ otelcol (agent mode) @ 127.0.0.1:4318 ◄──────┼─┘          │        ▼                              │
-│   batch → on-disk queue → retry ─────────────┼── OTLP/ ──►│   Kafka → otelcol ingester → ClickHouse│
-│   (optional) scrape dcgm-exporter :9400      │   HTTPS    │                                       │
-└──────────────────────────────────────────────┘   mTLS     └──────────────────────────────────────┘
+GPU NODE  (one agent per node; it covers all GPUs on the node)
+│
+│  ring buffers in host RAM  ──PULL: snapshot every 5 s──►  nvgx-agent (fork of nvtrace_continuous_export)
+│                                                             TableExporter → ~30 tables → ProfileSink
+│                                                                                            │
+│  ProfileSink (C++), every 5 s:                                                             │
+│    1. write   /var/lib/nvgx/spool/.tmp/w-<window_start>.json   (OTLP JSON, all GPUs) ◄─────┘
+│    2. rename  → /var/lib/nvgx/spool/w-<window_start>.json      (atomic: readers never see half a file)
+│    3. if the spool exceeds its cap (~1 GiB), delete the oldest files
+│                                        │
+│                                        │ local disk (no socket, no port)
+│                                        ▼
+│  OTel Collector (Go), AGENT mode
+│    otlpjsonfile receiver: include spool/*.json, poll every 200 ms, delete after read,
+│                           read position kept in file_storage
+│    → batch (1 s or 1 MB) → on-disk sending queue (file_storage, ~1 GiB) → retry forever
+│                                        │
+└────────────────────────────────────────┼──────────────────────────────────────────────────────────
+                                         │ PUSH: OTLP/HTTPS, protobuf, compressed, mTLS
+                                         ▼
+FLEET SIDE
+│  OTel Collector, GATEWAY mode: auth, schema check, stamps node identity
+│    → Kafka (nvgx.otlp-metrics, nvgx.otlp-logs; key gpu_uuid)
+│    → OTel Collector ingester → ClickHouse → Grafana, dashboard, alerts
 ```
 
 | Hop | Mode | Details |
 |---|---|---|
-| ProfileSink → local collector | push | OTLP/HTTP with **JSON** encoding (`/v1/metrics`, `/v1/logs`) over loopback. Written by hand in the existing sender thread, so the C++ fork gains no opentelemetry-cpp, protobuf or curl dependency |
+| Ring buffers → agent | pull | Snapshot every 5 s, in-process (unchanged) |
+| ProfileSink → spool directory | write | One file per window holding every GPU's metrics and log records (OTLP JSON: a `resourceMetrics` / `resourceLogs` entry per GPU). Written to `.tmp/`, then renamed into the spool. No opentelemetry-cpp, protobuf, curl or socket code in the C++ fork |
+| Spool directory → local collector | read | `otlpjsonfile` receiver (metrics and logs), polls every 200 ms, deletes each file after reading it, stores its read position in `file_storage` |
 | Local collector → ingest gateway | push | OTLP/HTTPS (protobuf, compressed) with mTLS; batching, on-disk queue and retries come from the collector |
 | Ingest gateway → Kafka | push | Stock collector `kafka` exporter, OTLP protobuf messages, key `gpu_uuid` |
 | Kafka → ClickHouse | pull | Stock collector (`kafka` receiver → `clickhouse` exporter); see §8 |
 
-The sender keeps its current behaviour: bounded queue (720 windows ≈ 1 h), oldest dropped first,
-exponential backoff from 1 s to 30 s.
+**Why a spool directory instead of an HTTP POST from ProfileSink:**
+
+- **No network code in the C++ fork.** The POC's HTTP sender thread, its retries and its in-memory queue go
+  away; ProfileSink only writes and renames files.
+- **The spool is a durable buffer.** If the collector is down or restarting, files accumulate and are read
+  when it comes back. Data survives agent and collector restarts (the POC's in-memory queue does not).
+- **Full decoupling.** Either process can restart independently, and the agent's snapshot loop never waits
+  on the collector.
+- **Access by file permissions** instead of a loopback port any local process can reach.
+
+**Alternatives considered:**
+
+| Option | Why not |
+|---|---|
+| HTTP POST to `127.0.0.1:4318` (the first draft) | Network code, retries and a non-durable queue in the C++ agent |
+| Shared-memory ring buffer | No stock collector receiver: needs a custom Go receiver (custom `ocb` build) and a ring format shared by C++ and Go. Buys no speed at one few-KB handoff per 5 s |
+| Named pipe (FIFO) | The contrib `namedpipe` receiver handles logs only, not metrics. The writer blocks or fails while the collector is down, so the agent needs its own queue again |
+| Unix-domain socket | The collector's gRPC servers can listen on `transport: unix`, but OTLP/gRPC needs a heavy C++ library; still a client-server exchange |
+
+**Two buffers, stacked:**
+
+| Outage | Absorbed by | Capacity | Survives restart? |
+|---|---|---|---|
+| Collector down | Spool directory (ProfileSink deletes the oldest files beyond the cap) | ~1 GiB ≈ 9 h for 8 GPUs (estimate: ~20 KB of OTLP JSON per GPU per window ≈ 32 KB/s) | ✅ |
+| Gateway, network or Kafka down | Collector's on-disk sending queue | ~1 GiB, set by `queue_size` with `sizer: bytes` (protobuf is smaller than JSON, so likely a day or more; to measure) | ✅ |
+
+When both are full, the oldest windows are dropped first; the newest data is kept.
+
+**Collector configuration (local, agent mode), sketch:**
+
+```yaml
+extensions:
+  file_storage/nvgx:
+    directory: /var/lib/nvgx/otelcol
+    timeout: 10s
+
+receivers:
+  otlpjsonfile:
+    include: [/var/lib/nvgx/spool/*.json]     # .tmp/ is not matched
+    start_at: beginning
+    poll_interval: 200ms
+    delete_after_read: true                   # needs feature gate filelog.allowFileDeletion
+    storage: file_storage/nvgx                # read position survives restarts
+
+processors:
+  batch: { timeout: 1s, send_batch_max_size: 8192 }
+
+exporters:
+  otlphttp:
+    endpoint: https://ingest.example:4318
+    compression: zstd
+    tls: { cert_file: ..., key_file: ..., ca_file: ... }    # mTLS
+    sending_queue:
+      storage: file_storage/nvgx              # on-disk queue (the default queue is in memory only)
+      sizer: bytes
+      queue_size: 1073741824                  # 1 GiB
+    retry_on_failure:
+      max_elapsed_time: 0                     # default 300s drops data after 5 minutes of failures
+
+service:
+  extensions: [file_storage/nvgx]
+  pipelines:
+    metrics: { receivers: [otlpjsonfile], processors: [batch], exporters: [otlphttp] }
+    logs:    { receivers: [otlpjsonfile], processors: [batch], exporters: [otlphttp] }
+```
+
+Run with `--feature-gates=filelog.allowFileDeletion`. Sources: the collector's `exporterhelper` README
+(sending queue and retry defaults; component stability beta) and the contrib `otlpjsonfile` receiver
+README (stability **alpha** for metrics and logs).
+
+**DuckDB is not needed in the fleet.** NVIDIA's `DuckDbTableSink` stores the full raw tables locally for
+debugging; it plays no part in delivery, grows ~6 GB/hour with NVTX rows, and slowed snapshot export from
+0.1–0.6 s to 2.8–3.8 s after an hour in the POC. Raw detail in the fleet comes from trace captures cut
+from the ring buffer instead. Today the patch ([`poc/agent/apply_fleet_patch.py`](../poc/agent/apply_fleet_patch.py))
+always writes DuckDB through a TeeSink; it needs a flag (for example `--no-duckdb`) so that only
+ProfileSink receives snapshots.
 
 ## 3. Attributes
 
@@ -206,7 +304,8 @@ The verdict stays computed on the node, as today; the raw numbers behind it are 
 window, joined on `gpu_uuid` and `window_start`.
 
 **Agent self-telemetry** (today's `agent.ingest_ms`, `queued`, `sent_utc_ns`) becomes ordinary metrics:
-`nvgx_agent_ingest_ms` (gauge), `nvgx_agent_queue_windows` (gauge), `nvgx_agent_dropped_windows` (sum).
+`nvgx_agent_ingest_ms` (gauge), `nvgx_agent_spool_bytes` (gauge), `nvgx_agent_spool_dropped_windows`
+(sum: windows deleted because the spool hit its cap).
 
 ## 8. Changes to the system and data designs
 
@@ -214,7 +313,8 @@ To make once this draft is accepted:
 
 | Document | Section | Change |
 |---|---|---|
-| [system-design.md](system-design.md) | §4 push/pull table | ProfileSink → local collector: OTLP metrics + logs (JSON) instead of "OTLP logs or our JSON as-is"; Vector drops out of the local-collector choice |
+| [system-design.md](system-design.md) | §1, §4 push/pull table | ProfileSink → local collector: a spool directory of OTLP JSON files (metrics + logs) read by the `otlpjsonfile` receiver, instead of an HTTP POST of "OTLP logs or our JSON as-is"; Vector drops out of the local-collector choice |
+| | §1 | DuckDbTableSink: off in the fleet (flag in the patch); the agent's TeeSink is no longer needed |
 | | §4 | DCGM: the local collector scrapes `dcgm-exporter` and pushes; Prometheus no longer pulls from the VMs |
 | [data-design.md](data-design.md) | §2 Kafka topics | `nvgx.profiles` → `nvgx.otlp-metrics` and `nvgx.otlp-logs` (OTLP protobuf, key `gpu_uuid`); `nvgx.trace-files` folds into `nvgx.otlp-logs` |
 | | §3 ClickHouse | The `clickhouse` exporter writes its standard tables (`otel_metrics_gauge`, `otel_metrics_sum`, `otel_metrics_exponential_histogram`, `otel_logs`). `profiles`, `kernel_stats`, `nccl_stats` and `kernel_names` become materialized views over them, one row per `(gpu_uuid, window_start)` as before |
@@ -238,8 +338,11 @@ Data points per GPU per 5 s window:
 - **Fleet rate:** 77 / 5 s × 10,000 GPUs ≈ **150,000 data points/s**, plus 2,000 log records/s. The data
   design's current estimate is ~64,000 inserted rows/s, so ClickHouse insert volume roughly doubles,
   still well within one cluster.
-- **Wire size:** OTLP/JSON on loopback is verbose (estimate 15–25 KB per window per GPU, local only).
-  Protobuf with compression on the network should land near today's ~3 KB per window. To measure.
+- **Spool (local disk):** OTLP JSON is verbose, estimated 15–25 KB per GPU per window: ~32 KB/s or
+  ~2.8 GB/day written for an 8-GPU node, each file deleted within a second of being written unless the
+  collector is down.
+- **Wire size:** protobuf with compression on the network should land near today's ~3 KB per GPU per
+  window. To measure.
 - **Prometheus-style backend (if ever added):** ~77 series per GPU plus explicit buckets if histograms are
   converted, ~1–2 M active series for 10,000 GPUs. Manageable because job IDs are not on the series.
 
@@ -254,7 +357,12 @@ Data points per GPU per 5 s window:
    This draft keeps both: the info metric for the GPU-to-job mapping, `jobs` for metadata.
 5. **Kafka in the middle:** keep it (replay, several consumers, buffering ClickHouse outages) or let the
    gateway write to ClickHouse directly at first.
-6. **DCGM profiling fields** (for example `DCGM_FI_PROF_SM_ACTIVE`) need the same GPU performance-monitor
+6. **`otlpjsonfile` is alpha.** Pin the collector version and test upgrades. Fallback if it breaks or
+   changes: a small custom Go receiver for the same spool format (custom `ocb` build); the C++ side stays
+   unchanged.
+7. **Spool granularity and cap:** one file per window per node (this draft, ~17,000 files a day, deleted
+   after reading) or per GPU; spool cap size (1 GiB ≈ 9 h of collector downtime).
+8. **DCGM profiling fields** (for example `DCGM_FI_PROF_SM_ACTIVE`) need the same GPU performance-monitor
    counters as the Nsight Perf SDK for AI. On traced nodes, scrape only DCGM device fields (power,
    temperature, clocks, memory, Xid).
 
@@ -262,8 +370,8 @@ Data points per GPU per 5 s window:
 
 | Work | Estimate |
 |---|---|
-| OTLP/JSON writer for metrics and logs in `NvgxFleetSink.h`, top-20 selection with stickiness, `__other__`, kernel hashes | ~400 lines of C++, 1–2 days |
-| Collector configs: local (OTLP receiver → batch → `file_storage` queue → OTLP/HTTPS mTLS) and gateway (→ Kafka, or → ClickHouse) | 0.5–1 day, configuration only |
+| OTLP/JSON writer for metrics and logs in `NvgxFleetSink.h`, top-20 selection with stickiness, `__other__`, kernel hashes; spool writer (write, rename, cap) replacing the HTTP sender; `--no-duckdb` flag in the patch | ~400 lines of C++ (net: the HTTP sender is removed), 1–2 days |
+| Collector configs: local (`otlpjsonfile` → batch → `file_storage` queue → OTLP/HTTPS mTLS) and gateway (→ Kafka, or → ClickHouse) | 0.5–1 day, configuration only |
 | ClickHouse: views that rebuild `profiles`, `kernel_stats`, `kernel_names`; percentile function | 1–2 days |
 | Dashboard: read from ClickHouse (or move to Grafana) instead of `nvgx_fleet.py`'s SQLite | 1–2 days |
 | **Total** | **~1–1.5 weeks** |
