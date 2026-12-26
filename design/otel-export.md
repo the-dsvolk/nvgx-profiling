@@ -1,7 +1,7 @@
-# OpenTelemetry export design (draft v0.3)
+# OpenTelemetry export design (draft v0.4)
 
 **Status:** for review (v0.2, 2026-12-25: spool-directory handoff instead of HTTP POST; v0.3: comparison
-with how Fleet Intelligence hands off data, §2). Nothing here
+with how Fleet Intelligence hands off data, §2; v0.4: `--no-duckdb` and the other agent flags, §2). Nothing here
 is implemented yet; the POC still POSTs one JSON profile per 5 s window (see [system design](system-design.md) §4
 and [`poc/agent/NvgxFleetSink.h`](../poc/agent/NvgxFleetSink.h)).
 
@@ -95,6 +95,7 @@ FLEET SIDE
 | Shared-memory ring buffer | No stock collector receiver: needs a custom Go receiver (custom `ocb` build) and a ring format shared by C++ and Go. Buys no speed at one few-KB handoff per 5 s |
 | Named pipe (FIFO) | The contrib `namedpipe` receiver handles logs only, not metrics. The writer blocks or fails while the collector is down, so the agent needs its own queue again |
 | Unix-domain socket | The collector's gRPC servers can listen on `transport: unix`, but OTLP/gRPC needs a heavy C++ library; still a client-server exchange |
+| Read the local DuckDB and send it via OTel | No stock receiver, raw tables instead of aggregates, one writer per file; see "DuckDB off in the fleet" below |
 
 **Two buffers, stacked:**
 
@@ -179,12 +180,45 @@ authentication, batching and retries; the resource attributes and identity metri
 on the alpha `otlpjsonfile` receiver and on `file_storage`, both of which Fleet Intelligence avoids
 (open question 6).
 
+### DuckDB off in the fleet: `--no-duckdb`
+
 **DuckDB is not needed in the fleet.** NVIDIA's `DuckDbTableSink` stores the full raw tables locally for
 debugging; it plays no part in delivery, grows ~6 GB/hour with NVTX rows, and slowed snapshot export from
 0.1–0.6 s to 2.8–3.8 s after an hour in the POC. Raw detail in the fleet comes from trace captures cut
 from the ring buffer instead. Today the patch ([`poc/agent/apply_fleet_patch.py`](../poc/agent/apply_fleet_patch.py))
-always writes DuckDB through a TeeSink; it needs a flag (for example `--no-duckdb`) so that only
-ProfileSink receives snapshots.
+always writes DuckDB through a TeeSink, so the patch gets a new flag:
+
+| Flag (added by the patch) | Default | Behaviour |
+|---|---|---|
+| `--spool-dir DIR` | empty = off | ProfileSink writes one OTLP JSON file per window into `DIR` (§2). Replaces the POC's `--fleet-url` |
+| `--spool-max-bytes N` | 1 GiB | Spool cap; beyond it ProfileSink deletes the oldest files and counts them in `nvgx_agent_spool_dropped_windows` (§7) |
+| `--no-duckdb` | off = DuckDB written as today | Snapshots go only to ProfileSink: the DuckDB database is never opened or created, and `--output-dir` holds only trace captures |
+
+Rules:
+
+- **Fleet nodes run `--spool-dir /var/lib/nvgx/spool --no-duckdb`.** Development boxes leave `--no-duckdb`
+  off and keep the local DuckDB for debugging; the spool output is the same either way.
+- **`--no-duckdb` without `--spool-dir` is a startup error**, since snapshots would go nowhere.
+- **Without either flag the binary behaves like stock** `nvtrace_continuous_export` (same rule as the
+  POC's empty `--fleet-url`).
+- **Implementation:** the TeeSink's type is fixed at compile time, so it gets a runtime switch that skips
+  the DuckDB branch, and the patch skips the code that opens the database file. As with the existing edits,
+  each new edit anchors on exact upstream text and fails loudly if the SDK source differs.
+
+**Why not read the local DuckDB and send that via OTel** (the Fleet Intelligence pattern of a local store
+plus an exporter, with a "last sent" marker added):
+
+- **No stock reader.** The collector's `sqlquery` receiver has no DuckDB driver and makes only gauges and
+  sums, not exponential histograms; it would need a custom receiver.
+- **Wrong data.** DuckDB holds NVIDIA's ~30 raw tables, not per-window aggregates. A reader would repeat
+  ProfileSink's logic (families, phases, histograms, top 20) in another language.
+- **One writer per file.** A DuckDB file is written by one process at a time; an outside reader can't open
+  it while the agent writes. The reader would have to live inside the C++ agent, which brings back the
+  network code, or the file would have to be rotated, which makes it a spool with big files.
+- **Slow and large** (numbers above).
+
+A local DuckDB on a development box could still be a source for rebuilding lost windows after a very long
+outage; that is not planned.
 
 ## 3. Attributes
 
@@ -347,7 +381,8 @@ To make once this draft is accepted:
 | Document | Section | Change |
 |---|---|---|
 | [system-design.md](system-design.md) | §1, §4 push/pull table | ProfileSink → local collector: a spool directory of OTLP JSON files (metrics + logs) read by the `otlpjsonfile` receiver, instead of an HTTP POST of "OTLP logs or our JSON as-is"; Vector drops out of the local-collector choice |
-| | §1 | DuckDbTableSink: off in the fleet (flag in the patch); the agent's TeeSink is no longer needed |
+| | §1 | DuckDbTableSink: off in the fleet with `--no-duckdb` (§2); development boxes keep it for debugging |
+| | §1 | Agent command line in the fleet: `--spool-dir /var/lib/nvgx/spool --no-duckdb` instead of `--fleet-url` |
 | | §4 | DCGM: the local collector scrapes `dcgm-exporter` and pushes; Prometheus no longer pulls from the VMs |
 | [data-design.md](data-design.md) | §2 Kafka topics | `nvgx.profiles` → `nvgx.otlp-metrics` and `nvgx.otlp-logs` (OTLP protobuf, key `gpu_uuid`); `nvgx.trace-files` folds into `nvgx.otlp-logs` |
 | | §3 ClickHouse | The `clickhouse` exporter writes its standard tables (`otel_metrics_gauge`, `otel_metrics_sum`, `otel_metrics_exponential_histogram`, `otel_logs`). `profiles`, `kernel_stats`, `nccl_stats` and `kernel_names` become materialized views over them, one row per `(gpu_uuid, window_start)` as before |
@@ -403,7 +438,7 @@ Data points per GPU per 5 s window:
 
 | Work | Estimate |
 |---|---|
-| OTLP/JSON writer for metrics and logs in `NvgxFleetSink.h`, top-20 selection with stickiness, `__other__`, kernel hashes; spool writer (write, rename, cap) replacing the HTTP sender; `--no-duckdb` flag in the patch | ~400 lines of C++ (net: the HTTP sender is removed), 1–2 days |
+| OTLP/JSON writer for metrics and logs in `NvgxFleetSink.h`, top-20 selection with stickiness, `__other__`, kernel hashes; spool writer (write, rename, cap) replacing the HTTP sender; patch flags `--spool-dir`, `--spool-max-bytes`, `--no-duckdb` (§2) | ~400 lines of C++ (net: the HTTP sender is removed), 1–2 days |
 | Collector configs: local (`otlpjsonfile` → batch → `file_storage` queue → OTLP/HTTPS mTLS) and gateway (→ Kafka, or → ClickHouse) | 0.5–1 day, configuration only |
 | ClickHouse: views that rebuild `profiles`, `kernel_stats`, `kernel_names`; percentile function | 1–2 days |
 | Dashboard: read from ClickHouse (or move to Grafana) instead of `nvgx_fleet.py`'s SQLite | 1–2 days |
