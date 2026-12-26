@@ -1,6 +1,7 @@
-# OpenTelemetry export design (draft v0.2)
+# OpenTelemetry export design (draft v0.3)
 
-**Status:** for review (v0.2, 2026-12-25: spool-directory handoff instead of HTTP POST). Nothing here
+**Status:** for review (v0.2, 2026-12-25: spool-directory handoff instead of HTTP POST; v0.3: comparison
+with how Fleet Intelligence hands off data, §2). Nothing here
 is implemented yet; the POC still POSTs one JSON profile per 5 s window (see [system design](system-design.md) §4
 and [`poc/agent/NvgxFleetSink.h`](../poc/agent/NvgxFleetSink.h)).
 
@@ -145,6 +146,38 @@ service:
 Run with `--feature-gates=filelog.allowFileDeletion`. Sources: the collector's `exporterhelper` README
 (sending queue and retry defaults; component stability beta) and the contrib `otlpjsonfile` receiver
 README (stability **alpha** for metrics and logs).
+
+### Prior art: how Fleet Intelligence hands off data
+
+Fleet Intelligence does **not** use a spool. Its agent POSTs directly, and nothing in its path keeps data
+through an outage longer than a few minutes. Read from the public source of
+[`fleet-intelligence-agent`](https://github.com/dsx-ai-factory/fleet-intelligence-agent) (commit `dc1f931`)
+and [`fleet-intelligence-oob-collector`](https://github.com/dsx-ai-factory/fleet-intelligence-oob-collector),
+December 2026:
+
+| Stage | Fleet Intelligence | nvgx (this design) |
+|---|---|---|
+| Agent → next hop | Agent (Go) POSTs OTLP protobuf over HTTP every **1 min**, to the backend or an in-cluster gateway | ProfileSink (C++) writes one OTLP JSON file per **5 s** window into a spool directory |
+| Local store | SQLite, 30 s samples, kept 24 h. A store for local queries, **not a send queue**: each export reads only the last 1 min | The spool directory *is* the send queue: a file is deleted only after the collector has read it |
+| Agent retries | 3 attempts, 5 s apart (`Retry-After` honored up to 60 s), only on network errors and HTTP 429/5xx; one token refresh on 401 | None needed in the agent; the collector reads the files whenever it is up |
+| Failed window | The agent keeps no record of what it sent. A minute that fails all retries is **never re-sent**, although it stays in SQLite for 24 h | Stays in the spool until read (up to the ~1 GiB cap ≈ 9 h) |
+| Collector / gateway queue | Gateway Deployment (2 replicas) using FI's own collector build. `sending_queue` 192 MiB per signal, **in memory**: the build has no `file_storage` extension, so the queue can't go on disk. `retry_on_failure.max_elapsed_time: 300s` | Local collector with an on-disk `sending_queue` (`file_storage`, ~1 GiB) and retries that never give up (`max_elapsed_time: 0`) |
+| Survives a restart or an outage over 5 min? | ❌ (lost in the in-memory queue and the one-minute read window) | ✅ (spool, then the disk queue) |
+| Offline mode | A separate manual mode that writes CSV/JSON files instead of POSTing. It is not a fallback when sending fails | n/a |
+
+The out-of-band collector (Rust, reads BMCs) uses the same gateway settings: 192 MiB in memory, 300 s.
+
+**Why the two designs differ.** Fleet Intelligence ships *state* that gets measured again: if one minute of
+GPU health is lost, the next minute replaces it, so a small gap is cheap and the agent stays simple. An
+nvgx window is an *event* that can't be measured again: a one-off set of kernel histograms and GPU-time
+counters. A lost window is a permanent hole in percentiles and GPU-time totals, so nvgx needs durable
+buffers at both hops.
+
+**What we copy from Fleet Intelligence:** a thin node agent; OTLP to a collector or gateway that owns
+authentication, batching and retries; the resource attributes and identity metric (§3, §4).
+**What we do differently:** the spool directory and the on-disk collector queue. The price is depending
+on the alpha `otlpjsonfile` receiver and on `file_storage`, both of which Fleet Intelligence avoids
+(open question 6).
 
 **DuckDB is not needed in the fleet.** NVIDIA's `DuckDbTableSink` stores the full raw tables locally for
 debugging; it plays no part in delivery, grows ~6 GB/hour with NVTX rows, and slowed snapshot export from
