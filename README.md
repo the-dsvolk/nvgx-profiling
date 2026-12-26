@@ -32,6 +32,8 @@ Proposal for fleet-wide continuous GPU profiling built on the SDK, going beyond 
 [`design/fleet-profiling.md`](design/fleet-profiling.md). Toward production:
 [`design/system-design.md`](design/system-design.md) (ring buffers → local collector → Kafka → ClickHouse,
 capture control, DCGM) and [`design/data-design.md`](design/data-design.md) (topics, tables, volumes).
+Proposed next step for review: [`design/otel-export.md`](design/otel-export.md) (profiles as OpenTelemetry
+metrics and logs, shipped like NVIDIA Fleet Intelligence).
 
 Browse the diagrams (pan, zoom, edit in the browser) on GitHub Pages:
 <https://the-dsvolk.github.io/nvgx-profiling/design/>.
